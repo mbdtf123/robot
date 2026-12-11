@@ -194,8 +194,11 @@ static float pid_compute(pid_ctrl_t* pid, float error) {
     if (pid->integral_band <= 0.0f || fabsf(error) < pid->integral_band) {
         i_term = pid->ki * dt * 0.5f * (error + pid->error_prev);  // 梯形积分
         integral += i_term;
-        // 积分量限幅 (软限幅, 约为limit的1/3~1/2)
-        integral = _constrain(integral, -pid->limit * 0.4f, pid->limit * 0.4f);
+        // ★ 积分量限幅: 2026-12-09 由 limit*0.4 改为 limit*1.0
+        //   原 0.4 倍会让稳态最大输出只有 KP*err + 0.4*limit (4V 时仅 3.2V),
+        //   等于把设计力矩砍了一半; 现在与 SimpleFOC 一致, 积分可到总限幅,
+        //   windup 由下面的条件积分(clamping)抑制。
+        integral = _constrain(integral, -pid->limit, pid->limit);
     }
 
     // --- 微分项 ---
@@ -233,7 +236,8 @@ static float pid_compute(pid_ctrl_t* pid, float error) {
 typedef enum {
     MODE_TORQUE = 0,
     MODE_SPEED,
-    MODE_POSITION_HOLD
+    MODE_POSITION_HOLD,
+    MODE_OPENLOOP_SPEED           // ★ 新增: 开环速度(不读编码器)
 } motor_mode_e;
 
 typedef struct {
@@ -245,6 +249,10 @@ typedef struct {
     float       elec_angle_accum;     // 电角度累积 (已弃用开环推演, 保留兼容)
     float       angle_accum;          // 机械角度连续累积 (rad, 可超±2π)
     float       angle_raw_prev;       // 上次原始角度 (用于检测跳变)
+    float       openloop_elec;        // ★ 开环模式: 当前电角度 (rad)
+    float       openloop_volts;       // ★ 开环模式: 电压幅值 (V)
+    int64_t     openloop_t_prev;      // ★ 开环模式: 上次更新时刻 (us)
+    float       last_uq;              // ★ 最近一次实际输出的 Uq (V), 调试用
     pid_ctrl_t  speed_pid;
     pid_ctrl_t  angle_pid;
     int         pin_a, pin_b, pin_c;
@@ -407,6 +415,10 @@ void motor_foc_init(void) {
         m->elec_angle_accum = 0.0f;
         m->angle_accum     = 0.0f;
         m->angle_raw_prev   = -1.0f;
+        m->openloop_elec    = 0.0f;
+        m->openloop_volts   = 2.5f;    // 开环默认电压, 转不动可调
+        m->openloop_t_prev  = 0;
+        m->last_uq          = 0.0f;
 
         // 速度环PID (电压制式, 单位: V)
         m->speed_pid.kp           = SPEED_KP;
@@ -463,6 +475,33 @@ void motor_speed(int id, float target_speed) {
     pid_reset(&m->speed_pid);
 }
 
+// ★ 新增: 开环速度模式 (完全不读编码器)
+//   电角度由 target_speed × 极对数 自行推演, 用于:
+//     1) 验证三相/驱动板/相序是否正常 (不依赖编码器和标定)
+//     2) 编码器或标定出问题时的应急驱动
+//   注意: 转不转、方向对不对, 取决于接线和 POLAR_PAIRS; 电压由
+//         motor_openloop_voltage() 设置, 默认 2.5V。
+void motor_speed_openloop(int id, float target_speed) {
+    if (id >= MOTOR_MAX_NUM || !g_motor[id].initialized) return;
+    motor_state_t* m = &g_motor[id];
+    m->mode = MODE_OPENLOOP_SPEED;
+    m->target_speed = target_speed;
+    m->openloop_t_prev = esp_timer_get_time();
+    pid_reset(&m->speed_pid);
+}
+
+// 设置开环模式下的电压幅值 (V)。转不动就加大, 建议 2~4V, 不要超过 6V
+void motor_openloop_voltage(int id, float volts) {
+    if (id >= MOTOR_MAX_NUM || !g_motor[id].initialized) return;
+    g_motor[id].openloop_volts = _constrain(volts, 0.0f, TORQUE_MAX_V);
+}
+
+// 读取最近一次实际输出的 Uq (V), 调试/诊断用
+float motor_get_uq(int id) {
+    if (id >= MOTOR_MAX_NUM) return 0.0f;
+    return g_motor[id].last_uq;
+}
+
 void motor_position_hold(int id) {
     if (id >= MOTOR_MAX_NUM || !g_motor[id].initialized) return;
     motor_state_t* m = &g_motor[id];
@@ -487,6 +526,26 @@ void motor_position_hold(int id) {
 void motor_update(int id) {
     if (id >= MOTOR_MAX_NUM || !g_motor[id].initialized) return;
     motor_state_t* m = &g_motor[id];
+
+    // ---- 开环速度模式: 不读编码器, 电角度自行推演 ----
+    if (m->mode == MODE_OPENLOOP_SPEED) {
+        int64_t now_us = esp_timer_get_time();
+        float dt = (m->openloop_t_prev > 0)
+                 ? (float)(now_us - m->openloop_t_prev) * 1e-6f
+                 : 1e-3f;
+        m->openloop_t_prev = now_us;
+        if (dt <= 0.0f || dt > 0.1f) dt = 1e-3f;   // 异常间隔保护
+
+        // Uq 方向跟随目标速度符号
+        float uq = (m->target_speed < 0.0f) ? -m->openloop_volts : m->openloop_volts;
+        foc_output(id, uq, normalize_angle(m->openloop_elec));
+        m->last_uq = uq;
+
+        // 推进电角度: ωe = ωm × PP
+        m->openloop_elec = normalize_angle(
+            m->openloop_elec + m->target_speed * (float)POLAR_PAIRS * dt);
+        return;                                    // ★ 不碰编码器
+    }
 
     // ---- Step 1: 更新编码器 (单次I2C读取, 无printf) ----
     enc_update(id);
@@ -545,6 +604,7 @@ void motor_update(int id) {
     }
 
     // ---- Step 4: SVPWM变换 + PWM输出 ----
+    m->last_uq = Uq_volts;
     foc_output(id, Uq_volts, elec_angle);
 
     // 调试打印 (每500次循环, 约0.5秒)

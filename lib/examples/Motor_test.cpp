@@ -3,7 +3,8 @@
  * @brief 2804 云台电机 FOC 开环标定 + 分级自检
  *
  * APP_MODE 说明:
- *   2 = 开环标定（默认）: 对齐 + 扫 3 圈电角度，测出极对数/方向/电角度偏移
+ *   4 = 逐相定位（A/B/C 单相通电, 判断哪一相开路或驱动失效）
+ *   2 = 开环标定: 对齐 + 扫 3 圈电角度，测出极对数/方向/电角度偏移
  *   1 = 分级自检        : 编码器 → 力矩锁轴 → 速度环
  *   0 = 只观测编码器    : 不动电机，最安全
  *   9 = 原总线舵机 ID 扫描
@@ -24,13 +25,16 @@
 // ================================================================
 // 参数区 —— 改这里
 // ================================================================
-#define APP_MODE              1     // 5=AS5600诊断 2=开环标定 1=自检(默认) 0=只看编码器 9=舵机扫描
+#define APP_MODE              2     // 2=开环标定 7=开环匀速 4=逐相定位 6=静态逐相通电 1=自检 0=只看编码器 5=AS5600 9=舵机扫描
 
 #define ENC_SDA_GPIO          7     // AS5600 SDA
 #define ENC_SCL_GPIO          15    // AS5600 SCL
 
 #define ENC_PROBE_SAMPLES     20
 #define ENC_PROBE_INTERVAL_MS 100
+
+// ---- 逐相测试轮数 (APP_MODE=4) ----
+#define PHASE_TEST_ROUNDS     5     // 5 轮 = 每相测 5 次, 能看出间歇接触不良
 
 // ---- 标定参数 ----
 #define CAL_ALIGN_V           2.5f  // 对齐电压 (V)，云台电机 2~3V 合适
@@ -44,7 +48,12 @@
 #define TORQUE_TEST_VALUE     0.10f  // 低速验证: 0.10 (0.8V)
 #define TORQUE_TEST_SECONDS   1
 #define SPEED_TEST_VALUE      2.0f   // 目标 2 rad/s (低速, 避开高转速下编码器失真)
-#define SPEED_TEST_SECONDS    12
+#define SPEED_TEST_SECONDS    30    // 匀速转动时长 (秒)
+
+// ---- 开环验证 (APP_MODE=7): 不读编码器, 直接按速度推演电角度 ----
+#define OPENLOOP_TEST_SPEED   2.0f   // 目标机械速度 rad/s
+#define OPENLOOP_TEST_VOLTS   2.5f   // 开环电压 V (转不动可加到 3~4V)
+#define OPENLOOP_TEST_SECONDS 30
 
 #define CTRL_STEP_US          1000
 // ================================================================
@@ -56,6 +65,7 @@
 #include "freertos/task.h"
 #include "esp_log.h"
 #include "esp_rom_sys.h"
+#include "esp_system.h"
 #include "driver/gpio.h"
 #include "driver/ledc.h"
 
@@ -342,12 +352,65 @@ static void self_test(void)
         esp_rom_delay_us(CTRL_STEP_US);
     }
 
-    ESP_LOGW(TAG, "--- 速度环: %.1f rad/s, %d 秒 ---", SPEED_TEST_VALUE, SPEED_TEST_SECONDS);
+    ESP_LOGW(TAG, "--- 速度环: %.1f rad/s, %d 秒 (带停转诊断) ---",
+             SPEED_TEST_VALUE, SPEED_TEST_SECONDS);
     motor_speed(0, SPEED_TEST_VALUE);
+
+    // ---- 停转诊断状态 ----
+    float ang_last     = enc_get_cached_angle(0);
+    int   stall_ms     = 0;      // 连续静止累计时间
+    int   stall_count  = 0;      // 停转次数
+    int   i2c_bad      = 0;      // I2C 采样失败的轮次数
+    bool  stall_logged = false;
+    int   ok5          = 5;
+
     for (int ms = 0; ms < SPEED_TEST_SECONDS * 1000; ms++) {
         motor_update(0);
         esp_rom_delay_us(CTRL_STEP_US);
+
+        float ang = enc_get_cached_angle(0);
+        float spd = enc_get_speed(0);
+
+        // 每 100 个循环判断一次: 2 rad/s 应转过约 0.2 rad, 小于 0.05 视为静止
+        if ((ms % 100) == 0) {
+            if (fabsf(ang - ang_last) < 0.05f) {
+                stall_ms += 100;
+            } else {
+                stall_ms = 0;
+                stall_logged = false;
+            }
+            ang_last = ang;
+        }
+
+        // 每 200 个循环采样 5 次 I2C, 判断编码器是否还"活着"
+        if ((ms % 200) == 0) {
+            ok5 = 0;
+            for (int k = 0; k < 5; k++) {
+                if (enc_read_raw(0) >= 0.0f) ok5++;
+            }
+            if (ok5 < 5) i2c_bad++;
+        }
+
+        // 卡住超过 300 个循环 -> 报警一次
+        if (stall_ms >= 300 && !stall_logged) {
+            stall_logged = true;
+            stall_count++;
+            ESP_LOGW(TAG, "!! 停转#%d: t=%dms spd=%.2f ang=%.3f I2C=%d/5",
+                     stall_count, ms, spd, ang, ok5);
+            if (ok5 == 5) {
+                ESP_LOGW(TAG, "   编码器正常 -> 转子被负载/摩擦卡住, 属力矩不足");
+            } else {
+                ESP_LOGW(TAG, "   I2C 读取失败 -> 编码器通信/干扰问题");
+            }
+        }
+
+        if ((ms % 1000) == 0) {
+            ESP_LOGI(TAG, "  t=%2ds  spd=%.2f  ang=%.3f  stall=%d  i2c_bad=%d",
+                     ms / 1000, spd, ang, stall_ms, i2c_bad);
+        }
     }
+
+    ESP_LOGW(TAG, "--- 速度环结束: 停转 %d 次, I2C 异常 %d 次 ---", stall_count, i2c_bad);
     motor_torque(0, 0.0f);
 }
 
@@ -379,6 +442,192 @@ static void servo_id_scan(void)
 #endif
 
 // ================================================================
+// 逐相定位测试 (APP_MODE = 4)
+//   原理: 依次只让一相"高"、另外两相"低", 定子磁场就固定在该相轴线上。
+//         健康电机 -> 三次分别把转子吸到相差约 120° 电角度 (17.1° 机械) 的位置;
+//         某一相开路/驱动失效 -> 该相通电时转子不动 => 直接定位坏相。
+//   注意: 直接用 LEDC, 不经过 lib/FOC, 也不需要用编码器闭环。
+// ================================================================
+static void cal_set_duty3(float da, float db, float dc)
+{
+    uint32_t a = (uint32_t)(clampf_(da, 0.0f, 1.0f) * 1023.0f);
+    uint32_t b = (uint32_t)(clampf_(db, 0.0f, 1.0f) * 1023.0f);
+    uint32_t c = (uint32_t)(clampf_(dc, 0.0f, 1.0f) * 1023.0f);
+
+    ledc_set_duty(LEDC_LOW_SPEED_MODE, (ledc_channel_t)0, a);
+    ledc_set_duty(LEDC_LOW_SPEED_MODE, (ledc_channel_t)1, b);
+    ledc_set_duty(LEDC_LOW_SPEED_MODE, (ledc_channel_t)2, c);
+    ledc_update_duty(LEDC_LOW_SPEED_MODE, (ledc_channel_t)0);
+    ledc_update_duty(LEDC_LOW_SPEED_MODE, (ledc_channel_t)1);
+    ledc_update_duty(LEDC_LOW_SPEED_MODE, (ledc_channel_t)2);
+}
+
+// ================================================================
+// 静态逐相通电 (APP_MODE = 6)
+//   每相连续通电 8 秒, 方便用万用表从容量驱动板输出:
+//     通电那一相的输出端子对 GND 应 ≈ 9.6V (80% × 12V)
+//     另外两相             应 ≈ 2.4V (20% × 12V)
+//   三个输出端子都量一遍, 哪个不跟随就可能有问题。
+// ================================================================
+static void static_phase_test(void)
+{
+    if (!enc_init(0, ENC_SDA_GPIO, ENC_SCL_GPIO)) {
+        ESP_LOGE(TAG, "enc_init 失败, 中止");
+        return;
+    }
+    cal_pwm_init();
+    cal_set_duty3(0.5f, 0.5f, 0.5f);
+    vTaskDelay(pdMS_TO_TICKS(500));
+
+    static const char *pn[3] = {"A", "B", "C"};
+
+    for (int round = 1; round <= 3; round++) {
+        for (int ph = 0; ph < 3; ph++) {
+            float d[3] = {0.20f, 0.20f, 0.20f};
+            d[ph] = 0.80f;
+
+            ESP_LOGW(TAG, "==== round%d 相%s 通电 8 秒 ====", round, pn[ph]);
+            ESP_LOGW(TAG, "     请量三个输出端子对 GND, 期望有一个 9.6V, 另两个 2.4V");
+            cal_set_duty3(d[0], d[1], d[2]);
+            vTaskDelay(pdMS_TO_TICKS(8000));
+
+            cal_set_duty3(0.5f, 0.5f, 0.5f);
+            ESP_LOGW(TAG, "---- 相%s 断开, 休息 2 秒 ----", pn[ph]);
+            vTaskDelay(pdMS_TO_TICKS(2000));
+        }
+    }
+
+    ESP_LOGW(TAG, "静态测试结束, 三相已关闭");
+    while (1) vTaskDelay(pdMS_TO_TICKS(1000));
+}
+
+// 角度差, 折叠到 [-π, π]
+static inline float angle_delta_f(float from, float to)
+{
+    float d = to - from;
+    while (d >  (float)M_PI) d -= 2.0f * (float)M_PI;
+    while (d < -(float)M_PI) d += 2.0f * (float)M_PI;
+    return d;
+}
+
+static void phase_test(void)
+{
+    if (!enc_init(0, ENC_SDA_GPIO, ENC_SCL_GPIO)) {
+        ESP_LOGE(TAG, "enc_init 失败, 中止");
+        return;
+    }
+    cal_pwm_init();
+    cal_set_duty3(0.5f, 0.5f, 0.5f);   // 三相 50% = 无电流
+    vTaskDelay(pdMS_TO_TICKS(500));
+
+    static const char *pn[3] = {"A", "B", "C"};
+    int dead_cnt[3] = {0, 0, 0};      // 每相"无响应"的轮数
+
+    for (int round = 1; round <= PHASE_TEST_ROUNDS; round++) {
+        for (int ph = 0; ph < 3; ph++) {
+
+            // ---- 极性 +: 该相 80%, 其余 20% ----
+            cal_set_duty3(0.5f, 0.5f, 0.5f);
+            vTaskDelay(pdMS_TO_TICKS(400));
+            float p0 = enc_read_retry();
+            {
+                float d[3] = {0.20f, 0.20f, 0.20f};
+                d[ph] = 0.80f;
+                cal_set_duty3(d[0], d[1], d[2]);
+                // ★ 回读 LEDC 硬件占空比寄存器: 自证"软件是否真的把三路写对了"
+                int w0 = (int)(d[0] * 1023.0f);
+                int w1 = (int)(d[1] * 1023.0f);
+                int w2 = (int)(d[2] * 1023.0f);
+                int r0 = (int)ledc_get_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0);
+                int r1 = (int)ledc_get_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_1);
+                int r2 = (int)ledc_get_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_2);
+                ESP_LOGW(TAG, "  [LEDC] 相%s 写入=%d/%d/%d  回读=%d/%d/%d",
+                         pn[ph], w0, w1, w2, r0, r1, r2);
+            }
+            vTaskDelay(pdMS_TO_TICKS(900));
+            float p1 = enc_read_retry();
+
+            // ---- 极性 -: 该相 20%, 其余 80% (磁场反向) ----
+            cal_set_duty3(0.5f, 0.5f, 0.5f);
+            vTaskDelay(pdMS_TO_TICKS(400));
+            float p2 = enc_read_retry();
+            {
+                float d[3] = {0.80f, 0.80f, 0.80f};
+                d[ph] = 0.20f;
+                cal_set_duty3(d[0], d[1], d[2]);
+            }
+            vTaskDelay(pdMS_TO_TICKS(900));
+            float p3 = enc_read_retry();
+
+            if (p0 < 0.0f || p1 < 0.0f || p2 < 0.0f || p3 < 0.0f) {
+                ESP_LOGW(TAG, "round%d 相%s: 编码器读取失败", round, pn[ph]);
+                continue;
+            }
+
+            float d1 = angle_delta_f(p0, p1);   // 正拉位移
+            float d2 = angle_delta_f(p2, p3);   // 反拉位移
+            float amp = fmaxf(fabsf(d1), fabsf(d2));
+            if (amp <= 5.0f) dead_cnt[ph]++;
+
+            ESP_LOGW(TAG, "round%d 相%s: 正拉=%+6.1f°  反拉=%+6.1f°  => %s",
+                     round, pn[ph],
+                     d1 * 180.0f / (float)M_PI,
+                     d2 * 180.0f / (float)M_PI,
+                     (amp > 5.0f) ? "有响应(通路)" : "无响应(该相不通)");
+        }
+    }
+
+    cal_set_duty3(0.5f, 0.5f, 0.5f);
+    for (int i = 0; i < 3; i++) {
+        ESP_LOGW(TAG, "统计: 相%s 无响应 %d/%d 轮 => %s",
+                 pn[i], dead_cnt[i], PHASE_TEST_ROUNDS,
+                 (dead_cnt[i] == 0) ? "稳定通路" :
+                 (dead_cnt[i] == PHASE_TEST_ROUNDS) ? "完全断路" : "间歇接触不良!!");
+    }
+    ESP_LOGW(TAG, "测试完成, 三相已关闭");
+    ESP_LOGW(TAG, "判读: 每相正拉/反拉中【至少一次】明显动 = 通路; 两次都≈0 = 该相不通");
+    while (1) vTaskDelay(pdMS_TO_TICKS(1000));
+}
+
+// ================================================================
+// 开环匀速验证 (APP_MODE = 7)
+//   不读编码器, 电角度由目标速度自行推演:
+//     能匀速转  -> 三相接线 / 驱动板 / 相序基本正常, 问题在编码器或标定
+//     不转/抖动 -> 硬件问题 (缺相、驱动通道坏)
+//   编码器每秒只"旁听"一次打印实测速度, 不参与控制。
+// ================================================================
+static void openloop_speed_test(void)
+{
+    if (!enc_init(0, ENC_SDA_GPIO, ENC_SCL_GPIO)) {
+        ESP_LOGW(TAG, "编码器不可用, 开环照常运行 (只是没有速度参考)");
+    }
+
+    motor_foc_init();
+    motor_openloop_voltage(0, OPENLOOP_TEST_VOLTS);
+    motor_speed_openloop(0, OPENLOOP_TEST_SPEED);
+
+    ESP_LOGW(TAG, "=== 开环匀速: %.1f rad/s, Uq=%.1fV, %d 秒 (不读编码器闭环) ===",
+             (double)OPENLOOP_TEST_SPEED, (double)OPENLOOP_TEST_VOLTS,
+             OPENLOOP_TEST_SECONDS);
+
+    for (int ms = 0; ms < OPENLOOP_TEST_SECONDS * 1000; ms++) {
+        motor_update(0);
+        enc_update(0);            // 仅用于监测实际转速, 不参与控制
+        esp_rom_delay_us(CTRL_STEP_US);
+
+        if ((ms % 1000) == 0) {
+            ESP_LOGI(TAG, "  t=%2ds  Uq=%.2fV  实测转速=%.2f rad/s  角度=%.3f",
+                     ms / 1000, (double)motor_get_uq(0),
+                     (double)enc_get_speed(0), (double)enc_get_cached_angle(0));
+        }
+    }
+
+    motor_torque(0, 0.0f);
+    ESP_LOGW(TAG, "开环测试结束, 已停止输出");
+    while (1) vTaskDelay(pdMS_TO_TICKS(1000));
+}
+
+// ================================================================
 // 入口
 // ================================================================
 extern "C" void app_main(void)
@@ -387,6 +636,17 @@ extern "C" void app_main(void)
     servo_id_scan();
     return;
 #else
+    {
+        // ★ 供电诊断: 若上次是掉电/欠压, 这里会显示 BROWNOUT
+        esp_reset_reason_t rr = esp_reset_reason();
+        ESP_LOGW(TAG, ">>> 复位原因 = %d %s",
+                 (int)rr,
+                 (rr == ESP_RST_POWERON)  ? "(上电/手动复位, 正常)" :
+                 (rr == ESP_RST_BROWNOUT) ? "((!!) BROWNOUT 欠压掉电!!)" :
+                 (rr == ESP_RST_SW)       ? "(软件复位)" :
+                 (rr == ESP_RST_PANIC)    ? "((!!) PANIC 崩溃!!)" :
+                 (rr == ESP_RST_TASK_WDT) ? "((!!) 任务看门狗!!)" : "(其他)");
+    }
     ESP_LOGI(TAG, "=================================================");
     ESP_LOGI(TAG, " 2804 FOC   VBUS=%.1fV  PP=%d  OFFSET=%.4f rad",
              (double)VBUS, POLAR_PAIRS, (double)ELEC_ANGLE_OFFSET);
@@ -397,6 +657,12 @@ extern "C" void app_main(void)
 
 #if APP_MODE == 2
     calibrate();
+#elif APP_MODE == 4
+    phase_test();
+#elif APP_MODE == 6
+    static_phase_test();
+#elif APP_MODE == 7
+    openloop_speed_test();
 #elif APP_MODE == 1
     self_test();
 #elif APP_MODE == 5

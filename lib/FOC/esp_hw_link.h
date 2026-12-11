@@ -50,6 +50,35 @@ void motor_torque(int id, float torque);
 void motor_speed(int id, float target_speed);
 
 /**
+ * @brief 开环速度控制 ★新增 (完全不读编码器)
+ * @param id           电机编号 (0 或 1)
+ * @param target_speed 目标机械速度 (rad/s), 正/负决定方向
+ *
+ * 电角度由 target_speed × POLAR_PAIRS 自行推演, 不依赖编码器和标定。
+ * 用途:
+ *   1) 排查三相接线 / 驱动板 / 相序是否正常 —— 能匀速转说明功率级基本没问题
+ *   2) 编码器或标定有问题时的应急驱动
+ * 注意: 方向是否正确取决于接线和 POLAR_PAIRS; 电压由 motor_openloop_voltage() 设置。
+ */
+void motor_speed_openloop(int id, float target_speed);
+
+/**
+ * @brief 设置开环模式的电压幅值 (默认 2.5V)
+ * @param id    电机编号
+ * @param volts 电压 (V), 内部限幅到 [0, TORQUE_MAX_V]
+ *
+ * 转不动就加大; 太大发热快, 建议 2~4V。
+ */
+void motor_openloop_voltage(int id, float volts);
+
+/**
+ * @brief 读取最近一次实际输出的 Uq (V), 供调试/诊断
+ * @param id 电机编号
+ * @return 最近一次的 Uq 电压 (V)
+ */
+float motor_get_uq(int id);
+
+/**
  * @brief 位置维持控制
  * @param id 电机编号 (0 或 1)
  *
