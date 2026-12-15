@@ -1,3 +1,16 @@
+/**
+ * @file duoji_control.c
+ * @brief ESP32-S3 总线舵机（UART2）字符串指令控制实现
+ *
+ * 说明: 固定使用 UART2，引脚取自 uart_config.h（TX=GPIO12 / RX=GPIO13），
+ *       波特率由 duoji_init() 传入（头文件建议 115200），8N1、无流控，接收缓冲 512 字节。
+ *       初始化时先 uart_driver_delete(UART_SERVO_NUM) 再重装驱动，因此会顶掉其他模块对 UART2 的占用。
+ *       指令为总线舵机文本协议：单条 "#001P1500T1000!"，批量 "{G0000#001P1000T1000!#002P2000T1500!}"；
+ *       移动/锁放/限位/模式类只确认发送结果，查位置、查 ID、改 ID 才读回包，回包超时 1000ms。
+ *       有效范围: 舵机 ID 0-254，PWM 500-2500，运动时间 0-9999ms；批量接口最多 20 个舵机。
+ *       注意: 与 uart_to_com_start_bridge() 互斥（同一 UART2），不要同时启动。
+ */
+
 #include "duoji_control.h"
 #include <stdio.h>
 #include <string.h>
@@ -8,8 +21,8 @@
 #include "freertos/task.h"
 #include "esp_log.h"
 
-// 使用我们之前创建的uart_to_com库
-#include "uart_to_com.h"
+/* 串口配置统一来源: 舵机 = UART2 / GPIO12 / GPIO13 */
+#include "uart_config.h"
 
 static const char *TAG = "DUOJI_CONTROL";
 
@@ -64,8 +77,8 @@ static bool format_duoji_batch_cmd(char *buffer, size_t buf_size, uint8_t num_se
 static duoji_status_t send_command(const char *cmd) {
     if (!cmd) return DUOJI_ERROR;
     int len = strlen(cmd);
-    int sent = uart_write_bytes(UART_NUM_2, cmd, len);
-    uart_flush(UART_NUM_2); // 确保发送完成
+    int sent = uart_write_bytes(UART_SERVO_NUM, cmd, len);
+    uart_flush(UART_SERVO_NUM); // 确保发送完成
     return (sent == len) ? DUOJI_OK : DUOJI_ERROR;
 }
 
@@ -74,7 +87,7 @@ static duoji_status_t send_command(const char *cmd) {
  */
 static duoji_status_t read_reply(char *buffer, size_t buffer_size) {
     if (!buffer || buffer_size == 0) return DUOJI_ERROR;
-    int len = uart_read_bytes(UART_NUM_2, (uint8_t*)buffer, buffer_size - 1, pdMS_TO_TICKS(UART_TIMEOUT_MS));
+    int len = uart_read_bytes(UART_SERVO_NUM, (uint8_t*)buffer, buffer_size - 1, pdMS_TO_TICKS(UART_TIMEOUT_MS));
     if (len > 0) {
         buffer[len] = '\0'; // 添加字符串结束符
         return DUOJI_OK;
@@ -106,18 +119,18 @@ duoji_status_t duoji_init(uint32_t baudrate) {
     };
 
     // 重新安装UART2，因为uart_to_com可能已经安装过
-    uart_driver_delete(UART_NUM_2);
-    esp_err_t err = uart_driver_install(UART_NUM_2, UART_TO_COM_BUF_SIZE * 2, 0, 0, NULL, 0);
+    uart_driver_delete(UART_SERVO_NUM);
+    esp_err_t err = uart_driver_install(UART_SERVO_NUM, UART_CFG_RX_BUF * 2, 0, 0, NULL, 0);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "Failed to install UART driver for DuoJi: %s", esp_err_to_name(err));
         return DUOJI_ERROR;
     }
-    err = uart_param_config(UART_NUM_2, &uart_config);
+    err = uart_param_config(UART_SERVO_NUM, &uart_config);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "Failed to configure UART parameters for DuoJi: %s", esp_err_to_name(err));
         return DUOJI_ERROR;
     }
-    err = uart_set_pin(UART_NUM_2, UART_TO_COM_UART2_TXD, UART_TO_COM_UART2_RXD, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE);
+    err = uart_set_pin(UART_SERVO_NUM, UART_SERVO_TX_GPIO, UART_SERVO_RX_GPIO, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "Failed to set UART pins for DuoJi: %s", esp_err_to_name(err));
         return DUOJI_ERROR;
@@ -280,7 +293,7 @@ bool duoji_id_exists(uint8_t id) {
     ESP_LOGD(TAG, "Sending command: %s", cmd);
 
     // 清空可能存在的旧数据 (不需要 dummy 缓冲区)
-    uart_flush_input(UART_NUM_2);
+    uart_flush_input(UART_SERVO_NUM);
     vTaskDelay(pdMS_TO_TICKS(10)); // 延迟一小会儿确保清空完成
 
     send_command(cmd);

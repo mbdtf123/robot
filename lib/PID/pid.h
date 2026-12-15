@@ -1,3 +1,15 @@
+/**
+ * @file pid.h
+ * @brief 通用离散 PID 控制器类 PIDController 的声明
+ *
+ * 说明: 通过重载 operator() 让对象像函数一样使用：输入误差，返回控制量。
+ *       构造时传入 P、I、D、ramp（输出变化率上限）与 limit（输出限幅）。
+ *       P/I/D/ramp/limit 为公有成员，可在运行中直接赋值实现在线调参。
+ *       实现位于 pid.cpp，时间戳取自 ESP-IDF 的 esp_timer，类型为 int64_t 微秒。
+ *       一个对象对应一路被控量（速度环、直立环、位置环各一个），状态未加锁不可共享。
+ *       本头文件只依赖 stdint.h，不含 ESP-IDF 头文件，便于在主机侧引用声明。
+ */
+
 #ifndef PID_H
 #define PID_H
 

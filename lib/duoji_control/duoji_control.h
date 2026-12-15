@@ -1,3 +1,13 @@
+/**
+ * @file duoji_control.h
+ * @brief ESP32-S3 总线舵机控制库的对外接口声明
+ *
+ * 说明: 只声明 duoji_status_t 状态码与单舵机/批量控制函数，不含引脚与波特率宏。
+ *       实际通信串口在 .c 内固定为 UART2（TX=GPIO12 / RX=GPIO13，引脚宏来自 uart_to_com.h），
+ *       波特率由 duoji_init() 传入。负值/越界参数会返回 DUOJI_INVALID_ID 或 DUOJI_ERROR。
+ *       注意: duoji_init() 会独占 UART2 并重装驱动，不能再与 uart_to_com 透传桥同时使用。
+ */
+
 #ifndef DUOJI_CONTROL_H
 #define DUOJI_CONTROL_H
 

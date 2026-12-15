@@ -1,3 +1,16 @@
+/**
+ * @file Kms_move.c
+ * @brief 双足舵机步态演示：左腿往复摆动、右腿固定站立的 app_main 实现
+ *
+ * 说明: 上层应用入口，经 duoji_control 的总线舵机接口驱动 0 号(Alpha) 与 2 号(Beta) 舵机。
+ *       步态: 左腿足端 x 在 0~99mm 间往返，y 叠加正弦（基线 120mm、幅值 15mm、周期 128），
+ *       每步先 inverse_kinematics 再 left_leg_control，把关节角换算成 1500us ± 7.5us/deg 的脉冲，
+ *       限幅 500~2500us 并用 OFFSET_LF/OFFSET_LR 微调零点；STEP_DELAY 30ms 决定摆动节奏。
+ *       右腿坐标固定 (50, 120) 仅作逆解参考，本文件不驱动右侧舵机，上机前须确认机械限位。
+ *       依赖 FreeRTOS 延时、ESP_LOG 日志与 UART_NUM_0(115200)；本文件自带 app_main，勿在别处重复定义。
+ *       头文件包含已统一为 #include "Kms.h"（区分大小写的文件系统上安全）。
+ */
+
 #include <stdio.h>
 #include <string.h>
 #include <math.h>
@@ -7,7 +20,7 @@
 #include "esp_log.h"
 
 #include "duoji_control.h"
-#include "kms.h"
+#include "Kms.h"
 
 static const char *TAG = "BIPEDAL";
 

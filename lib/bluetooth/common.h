@@ -1,3 +1,14 @@
+/**
+ * @file common.h
+ * @brief BLE 模块公共头文件：统一引入 STD/ESP/FreeRTOS/NimBLE 依赖与全局宏
+ *
+ * 说明: gap.c 与 gatt_svc.c 都先包含本文件，避免重复罗列头文件。
+ *       已包含 ble_hs / ble_gap / ble_gatt / ble_uuid、nimble_port 及
+ *       ble_svc_gap、ble_svc_gatt 服务，另含 nvs_flash（BLE 初始化需先
+ *       nvs_flash_init）与 esp_log。
+ *       全局宏 TAG 用作日志标签，DEVICE_NAME 为广播的设备名
+ *       "ESP32S3_BLE"，如需修改名称只改这里即可。
+ */
 /*
  * SPDX-FileCopyrightText: 2024 Espressif Systems (Shanghai) CO LTD
  *

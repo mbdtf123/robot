@@ -22,6 +22,8 @@ src/main.cpp            ← 测试入口，所有工作模式都在这里选
 lib/FOC/esp_hw_link.cpp ← FOC 底层库（编码器 + SVPWM + PID + 三种控制模式）
 lib/FOC/foc_config.h    ← 电机参数 / PID 参数 / 引脚定义
 lib/duoji_control/      ← 总线舵机库（仅 APP_MODE=9 用到）
+stm32/                  ← STM32F103C8T6 双路 AS5600 编码器采集前端
+                          （独立 PlatformIO 工程，构建见 stm32/README.md）
 ```
 
 ---

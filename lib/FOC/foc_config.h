@@ -1,5 +1,20 @@
+/**
+ * @file foc_config.h
+ * @brief FOC 集中配置：双电机/编码器引脚、电机参数与 PID 增益
+ *
+ * 说明: 纯宏定义，无函数与代码，供 esp_hw_link.c 等模块统一取值，改这里即可换引脚或调参数。
+ *       引脚: 0 号电机 A/B/C = GPIO 4/5/6，编码器 SDA/SCL = GPIO 7/15；1 号电机 A/B/C = GPIO 16/17/18，
+ *       编码器 SDA/SCL = GPIO 8/3；两片 AS5600 地址均为 0x36，靠各自的 I2C 总线区分。
+ *       参数: 母线 VBUS 12V，极对数 POLAR_PAIRS 7，PWM 20kHz，启用 SVPWM 中点注入，编码器分辨率 4096。
+ *       PID: 速度环 SPEED_KP/KI/KD = 0.8/0.5/0.001（输出限幅 4V），位置环 ANGLE_*（限幅 10V），
+ *       均带积分分离带抗饱和；ELEC_ANGLE_OFFSET = 1.55881 rad 为电角度零位校准，改机械装配后须重标。
+ *       ENC_SOURCE_UART = 1 时改用 STM32 经 UART 转发两路角度（GPIO10 收，115200，必须共地）。
+ */
+
 #ifndef FOC_CONFIG_H_
 #define FOC_CONFIG_H_
+
+#include "uart_config.h"   /* 串口统一配置: STM32 通信口 = UART1/GPIO11/GPIO10 */
 
 // ======== 核心电机参数 ========
 #define VBUS                12.0f    // 母线电压 (V)
@@ -8,9 +23,9 @@
 
 // ======== 硬件引脚定义,这里增加到两个电机。 ========
 //0号电机及编码器
-#define MOTOR_PHASE_A_GPIO_0    4
-#define MOTOR_PHASE_B_GPIO_0    5
-#define MOTOR_PHASE_C_GPIO_0    6
+#define MOTOR_PHASE_A_GPIO_0    4  //in1
+#define MOTOR_PHASE_B_GPIO_0    5  //in2
+#define MOTOR_PHASE_C_GPIO_0    6  //in3
 
 #define ENCODER_I2C_SDA_GPIO_0  7
 #define ENCODER_I2C_SCL_GPIO_0  15
@@ -81,5 +96,18 @@
 // 如果电机不转或抖动, 尝试调整此值
 // 2026-11-08 开环标定实测: th0=5.3873rad, PP=7.002 -> OFFSET = π/2 - PP*th0 = 1.5588
 #define ELEC_ANGLE_OFFSET   1.55881f
+
+// ======== 编码器数据来源 (2026-12-12 新增) ========
+// 0 = ESP32 自己 I2C 直读 AS5600 (原有行为, 默认)
+// 1 = 从 STM32F103C8T6 经 UART 接收 (两路角度都由 STM32 采集转发, ESP32 不再碰 I2C 编码器)
+//     接线: STM32 PA9(TX) -> ESP32 GPIO10(RX), 必须共地
+//     切换前先确认: STM32 已烧录固件并在发帧, 否则编码器全读不到 -> 电机不动
+#define ENC_SOURCE_UART     0
+
+// UART 模式参数 (仅 ENC_SOURCE_UART = 1 时生效)
+#define ENC_UART_NUM        UART_STM32_NUM
+#define ENC_UART_TX_GPIO    UART_STM32_TX_GPIO      // 接 STM32 PA10 (预留, 目前不用)
+#define ENC_UART_RX_GPIO    UART_STM32_RX_GPIO      // 接 STM32 PA9 (必须)
+#define ENC_UART_BAUD       UART_STM32_BAUD  // 必须与 STM32 端一致
 
 #endif // FOC_CONFIG_H_

@@ -1,3 +1,16 @@
+/**
+ * @file gatt_svc.c
+ * @brief 自定义 GATT 消息服务（FFE0）的收发实现
+ *
+ * 说明: 注册一主服务 FFE0：FFE1 为 RX（Write，手机写入指令），
+ *       FFE2 为 TX（Read/Notify）。写入内容拷进 512 字节 rx_buffer，触发
+ *       cmd_callback，并向客户端 notify "OK"；读取 FFE2 返回 "Ready, buf:N" 状态串。
+ *       上层可用 ble_cmd_available() 判断有无数据，ble_cmd_get() 逐字符
+ *       取出，ble_cmd_get_message() 一次性取走并清空缓冲；
+ *       ble_send_response() 通过当前连接句柄主动推送消息。
+ *       连接句柄由 gatt_svc_gap_event_handler() 在 CONNECT/DISCONNECT
+ *       事件中更新，断开时清空缓冲；未连接时发送会直接返回 -1。
+ */
 /*
  * SPDX-FileCopyrightText: 2024-2025 Espressif Systems (Shanghai) CO LTD
  *

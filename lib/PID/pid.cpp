@@ -1,3 +1,14 @@
+/**
+ * @file pid.cpp
+ * @brief PIDController 的实现：基于 esp_timer 微秒时间戳的离散 PID 计算
+ *
+ * 说明: 依赖 ESP-IDF 的 esp_timer_get_time()，只能在 ESP32 平台上编译运行。
+ *       积分项采用 Tustin（梯形）变换，微分项用一阶差分，积分量限幅在 ±limit/3 做抗饱和。
+ *       输出先按 ±limit 限幅，再受 output_ramp 约束变化率，防止执行器指令突变。
+ *       采样周期 Ts 异常（≤0 或 >0.5s）时回退为 1ms，避免除零与计时器溢出。
+ *       每个对象内部保存上一拍状态，需按固定周期调用，且不要被多个任务并发使用。
+ */
+
 #include "pid.h"
 #include "esp_timer.h"   // 乐鑫高精度定时器
 #include "esp_log.h"     // 可选：用于调试输出

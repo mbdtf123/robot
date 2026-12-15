@@ -1,3 +1,15 @@
+/**
+ * @file Kms.c
+ * @brief 双足并联五连杆腿的正/逆运动学求解实现
+ *
+ * 说明: 逆解由足端目标坐标 (x, y) 解出左右腿的 alpha(大腿)/beta(小腿) 关节角，正解反之回推足端位置。
+ *       依赖 Kms.h 的 Node、JointAngles 结构与连杆尺寸 L1~L5（单位 mm），以及标准库 libm。
+ *       y 方向先限幅到 70~180mm；alpha 归一化到 [0, 2PI) 以配合舵机 s0 = alpha - 90 的映射；
+ *       beta 折到 (-PI, PI] 以保留负角，再由 select_beta 取 [-PI/2, PI/2] 的解，保证两曲柄同装配构型。
+ *       纯浮点计算，不访问硬件；无解时返回 false 且输出结构体已清零，调用方必须判返回值。
+ *       sqrt 项为负即该侧无解，属正常几何越界，不应当作运行错误处理。
+ */
+
 #include "Kms.h" //    里面定义了 Node, JointAngles 结构体和 L1-L5 常量
 #include <math.h>       // 引入 C 标准数学库，ESP-IDF 内置支持
 #include <stdint.h>     // 引入标准整数类型

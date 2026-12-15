@@ -1,3 +1,16 @@
+/**
+ * @file gap.c
+ * @brief BLE GAP 广播与连接/断开事件处理实现
+ *
+ * 说明: adv_init() 先用 ble_hs_util_ensure_addr 确保有可用蓝牙地址，
+ *       由 ble_hs_id_infer_auto 推断地址类型并打印，随后调用
+ *       start_advertising() 开始广播；gap_init() 负责 GAP 服务初始化、
+ *       设置设备名 DEVICE_NAME 与外观值。
+ *       广播为可连接、通用发现模式（BLE_GAP_CONN_MODE_UND / DISC_MODE_GEN），
+ *       响应包携带本机地址与 https://espressif.com 的 URI 字段。
+ *       连接与断开事件除打印日志外，会转发给 gatt_svc_gap_event_handler()
+ *       以维护连接句柄；断开或广播结束后自动重新开始广播，保证随时可连。
+ */
 /*
  * SPDX-FileCopyrightText: 2024 Espressif Systems (Shanghai) CO LTD
  *

@@ -21,6 +21,9 @@
 
 #include "esp_hw_link.h"
 #include "foc_config.h"
+#if ENC_SOURCE_UART
+#include "enc_link_uart.h"
+#endif
 #include "driver/ledc.h"
 #include "esp_timer.h"
 #include <math.h>
@@ -43,6 +46,25 @@ typedef struct {
 static encoder_t g_enc[2] = {};
 
 bool enc_init(int id, int sda, int scl) {
+#if ENC_SOURCE_UART
+    /* UART 模式: 两路角度都来自 STM32, 只需初始化一次串口, 不走 I2C */
+    (void)sda;
+    (void)scl;
+
+    if (id == 0) {
+        if (!enc_uart_init(ENC_UART_NUM, ENC_UART_TX_GPIO, ENC_UART_RX_GPIO, ENC_UART_BAUD)) {
+            printf("ENC UART init 失败\n");
+            return false;
+        }
+        g_enc[0].is_ready = true;
+        g_enc[1].is_ready = true;   /* 两路共用同一份 UART 数据 */
+        g_enc[0].last_time = (float)esp_timer_get_time() / 1000000.0f;
+        g_enc[1].last_time = g_enc[0].last_time;
+        return true;
+    }
+
+    return g_enc[id].is_ready;
+#else
     if (g_enc[id].is_ready) return true;
 
     i2c_master_bus_handle_t bus;
@@ -67,9 +89,24 @@ bool enc_init(int id, int sda, int scl) {
     g_enc[id].last_time = (float)esp_timer_get_time() / 1000000.0f;  // ✅ 已修正: 1000000
     printf("ENC%d OK (SDA=%d SCL=%d)\n", id, sda, scl);
     return true;
+#endif
 }
 
 float enc_read_raw(int id) {
+#if ENC_SOURCE_UART
+    uint16_t raw = ENC_LINK_RAW_INVALID;
+
+    if (!g_enc[id].is_ready) return -1.0f;
+
+    /* 非阻塞收帧: 每个控制周期调一次, 消化两帧间隔内到达的字节 */
+    enc_uart_poll();
+
+    if (!enc_uart_get_raw(id, &raw)) {
+        return -1.0f;   /* 无有效帧 -> 沿用 enc_update 的"保持上一角度"容错策略 */
+    }
+
+    return (float)raw * 2.0f * M_PI / 4096.0f;
+#else
     if (!g_enc[id].is_ready) return -1.0f;
 
     uint8_t reg = ANGLE_REG, buf[2];
@@ -78,6 +115,7 @@ float enc_read_raw(int id) {
 
     uint16_t raw = (buf[0] << 8) | buf[1];
     return (float)raw * 2.0f * M_PI / 4096.0f;
+#endif
 }
 
 float enc_get_cached_angle(int id) { return g_enc[id].cached_angle; }

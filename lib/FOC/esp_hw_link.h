@@ -1,3 +1,15 @@
+/**
+ * @file esp_hw_link.h
+ * @brief ESP32-S3 端 FOC 电机与 AS5600 编码器的底层硬件接口声明
+ *
+ * 说明: 仅声明接口，实现位于 esp_hw_link.c；引脚与参数全部取自 foc_config.h，本文件不含具体数值。
+ *       编码器: AS5600 走 I2C（enc_init/enc_read_raw/enc_update/enc_get_speed），供闭环电角度使用。
+ *       电机: 两路（id = 0/1），提供力矩环 motor_torque、速度环 motor_speed、位置维持
+ *       motor_position_hold，以及完全不读编码器、由目标速度推演电角度的开环 motor_speed_openloop。
+ *       实时性: motor_update() 需按 1ms 周期（FOC_LOOP_FREQ/PID_LOOP_FREQ）调用，内部完成采样→PID→SVPWM。
+ *       依赖 ESP-IDF 的 driver/i2c_master.h、driver/gpio.h、esp_timer.h，须在 ESP32 平台编译。
+ */
+
 #ifndef ESPFOC__HW_LINK_H_
 #define ESPFOC__HW_LINK_H_
 

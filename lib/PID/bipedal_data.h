@@ -1,3 +1,14 @@
+/**
+ * @file bipedal_data.h
+ * @brief 双足机器人控制用的纯数据结构定义（电机目标值 / 电机参数 / 运动学参数）
+ *
+ * 说明: 只包含 typedef 结构体，不含函数实现与硬件依赖，供 pid_control、Kms 等模块共享。
+ *       motorstarget 承载六路电机目标值（左右大腿、小腿与左右轮毂电机）。
+ *       motorsparam 保存关节角度与四个零位校准值，用于上电对齐。
+ *       motionControlParams 汇总腿长、机身宽度、关节角、当前/目标坐标、KP 增益与力矩上限。
+ *       结构体成员未做默认初始化，使用前请自行清零；改动字段名须同步检查引用它的源文件。
+ */
+
 #ifndef _BIPEDAL_DATA_h
 #define _BIPEDAL_DATA_h
 
