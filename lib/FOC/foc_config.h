@@ -5,9 +5,9 @@
  * 说明: 纯宏定义，无函数与代码，供 esp_hw_link.c 等模块统一取值，改这里即可换引脚或调参数。
  *       引脚: 0 号电机 A/B/C = GPIO 4/5/6，编码器 SDA/SCL = GPIO 7/15；1 号电机 A/B/C = GPIO 16/17/18，
  *       编码器 SDA/SCL = GPIO 8/3；两片 AS5600 地址均为 0x36，靠各自的 I2C 总线区分。
- *       参数: 母线 VBUS 12V，极对数 POLAR_PAIRS 7，PWM 20kHz，启用 SVPWM 中点注入，编码器分辨率 4096。
+ *       参数: 母线 VBUS 12V，极对数 POLAR_PAIRS -7（2026-12-18 重标）, PWM 20kHz，启用 SVPWM 中点注入，编码器分辨率 4096。
  *       PID: 速度环 SPEED_KP/KI/KD = 0.8/0.5/0.001（输出限幅 4V），位置环 ANGLE_*（限幅 10V），
- *       均带积分分离带抗饱和；ELEC_ANGLE_OFFSET = 1.55881 rad 为电角度零位校准，改机械装配后须重标。
+ *       均带积分分离带抗饱和；ELEC_ANGLE_OFFSET = 2.73070 rad 为电角度零位校准（2026-12-18 重标），改机械装配后须重标。
  *       ENC_SOURCE_UART = 1 时改用 STM32 经 UART 转发两路角度（GPIO10 收，115200，必须共地）。
  */
 
@@ -18,7 +18,8 @@
 
 // ======== 核心电机参数 ========
 #define VBUS                12.0f    // 母线电压 (V)
-#define POLAR_PAIRS         7        // 极对数
+#define POLAR_PAIRS         -7       // 0 号电机(A 路)极对数; 2026-12-18 重标: 编码器方向为负(递减) -> 取 -7
+#define POLAR_PAIRS_1       -7       // 1 号电机(B 路)极对数; 2026-12-18 标定: 方向为负(递减) -> 取 -7
 #define CALI_TORQUE         1.0f
 
 // ======== 硬件引脚定义,这里增加到两个电机。 ========
@@ -95,19 +96,33 @@
 // 常见值: 0, π/2(1.57), -π/2(-1.57), π(3.14)
 // 如果电机不转或抖动, 尝试调整此值
 // 2026-11-08 开环标定实测: th0=5.3873rad, PP=7.002 -> OFFSET = π/2 - PP*th0 = 1.5588
-#define ELEC_ANGLE_OFFSET   1.55881f
+// 2026-12-16 重新标定(编码器改接 STM32 后方向变负): th0=3.7475rad, PP=7.018, 方向=反(递减)
+//   按 POLAR_PAIRS=-7 反算: OFFSET = π/2 - (-7)*3.7475 = 2.67056 rad
+// 2026-12-18 再次重标(排除功率级/接线变化后): th0=0.1657rad, PP=6.990, 方向=反(递减)
+//   按 POLAR_PAIRS=-7 反算: OFFSET = π/2 - (-7)*0.1657 = 2.73070 rad
+#define ELEC_ANGLE_OFFSET   2.73070f
+// 1 号电机(B 路): 2026-12-18 标定: th0=0.1074 rad, PP=7.042, 方向=反(递减)
+//   按 POLAR_PAIRS_1=-7 反算: OFFSET = π/2 - (-7)*0.1074 = 2.32260 rad
+#define ELEC_ANGLE_OFFSET_1 2.32260f
 
-// ======== 编码器数据来源 (2026-12-12 新增) ========
-// 0 = ESP32 自己 I2C 直读 AS5600 (原有行为, 默认)
-// 1 = 从 STM32F103C8T6 经 UART 接收 (两路角度都由 STM32 采集转发, ESP32 不再碰 I2C 编码器)
+// ======== 编码器数据来源 (2026-12-12 新增, 2026-12-15 默认切到 UART, 2026-12-16 切回 UART 测 STM32 读编码器) ========
+// 0 = ESP32 自己 I2C 直读 AS5600 (SDA=GPIO7 / SCL=GPIO15)
+// 1 = 从 STM32F103C8T6 经 UART 接收 (两路角度都由 STM32 采集转发, ESP32 不再碰 I2C 编码器)  ← 当前: 测试 STM32 读编码器
 //     接线: STM32 PA9(TX) -> ESP32 GPIO10(RX), 必须共地
-//     切换前先确认: STM32 已烧录固件并在发帧, 否则编码器全读不到 -> 电机不动
-#define ENC_SOURCE_UART     0
+//     STM32 侧固件: stm32/src/main.cpp (编码器前端, 500 Hz / 9 字节帧 / 115200)
+//     ⚠️ 切到 1 后如果 STM32 没在发帧, enc_read_raw() 恒返回 -1 -> 电机不转(不会失控), 属安全失败
+// ⚠️ 直读模式下 AS5600 的 SDA/SCL 必须接 ESP32 的 GPIO7/15, 不能和 STM32 的 PB6/PB7 并联(两个主设备会抢总线)
+#define ENC_SOURCE_UART     1
 
 // UART 模式参数 (仅 ENC_SOURCE_UART = 1 时生效)
 #define ENC_UART_NUM        UART_STM32_NUM
 #define ENC_UART_TX_GPIO    UART_STM32_TX_GPIO      // 接 STM32 PA10 (预留, 目前不用)
 #define ENC_UART_RX_GPIO    UART_STM32_RX_GPIO      // 接 STM32 PA9 (必须)
 #define ENC_UART_BAUD       UART_STM32_BAUD  // 必须与 STM32 端一致
+
+// UART 模式下: 超过这么久(ms)没有新帧, 才让速度估计缓慢衰减.
+// STM32 每 2 ms 发一帧, 而控制环 1 ms 调一次 enc_update(),
+// 所以大多数周期"本来就没有新帧", 不能每个周期都当失败去衰减(算法见 enc_update).
+#define ENC_UART_STALE_DECAY_MS  20
 
 #endif // FOC_CONFIG_H_

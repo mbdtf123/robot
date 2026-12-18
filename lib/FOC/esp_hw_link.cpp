@@ -41,6 +41,7 @@ typedef struct {
     float last_angle, last_time, speed;
     float filtered_speed;        // ★ 低通滤波后速度
     float cached_angle;          // ★ enc_update缓存的角度 (避免重复I2C读)
+    uint32_t uart_frame_seen;    // ★ UART模式: 已消费到的帧计数(判断"本周期有没有新数据")
 } encoder_t;
 
 static encoder_t g_enc[2] = {};
@@ -122,15 +123,51 @@ float enc_get_cached_angle(int id) { return g_enc[id].cached_angle; }
 float enc_get_speed(int id) { return g_enc[id].filtered_speed; }
 
 void enc_update(int id) {
+    if (id < 0 || id >= 2) return;
+
     float now = (float)esp_timer_get_time() / 1000000.0f;  // ✅ 已修正: 1000000
+
+#if ENC_SOURCE_UART
+    /* ============================================================
+     * UART 模式的速率匹配 (2026-12-15 修复)
+     *   STM32 每 2 ms 才发一帧(500 Hz), 而控制环 1 ms 调一次本函数。
+     *   旧实现每个控制周期都"读一次 + 用 now-last_time 算 dt":
+     *     - 同一帧会被重复读到 2 次: 第 2 次 diff=0 而 dt≠0,
+     *       速度样本就在 0 和 ~2 倍之间来回跳; LPF 平均后勉强接近真值,
+     *       但会给速度环留下约 500 Hz 的速度纹波(Uq 跟着抖);
+     *     - 读失败时还把 last_time 前移到 now, 恢复瞬间 dt 被缩短 -> 速度尖峰。
+     *
+     *   修复: 以"帧计数有没有增加"作为"本周期有没有新数据"的唯一判据;
+     *         dt 用 ESP32 收到该帧的时刻(enc_uart_last_rx_us)而不是控制环调用时刻,
+     *         避免 1 kHz 控制环把 dt 量化成 1/3 ms 抖动。
+     * ============================================================ */
+    if (g_enc[id].is_ready) {
+        uint32_t fc;
+
+        enc_uart_poll();                       /* 非阻塞消化 RX 缓冲 */
+
+        fc = enc_uart_frame_count();
+        if (fc == g_enc[id].uart_frame_seen) {
+            /* 本周期没有新帧: 保持上次角度, 控制环可继续用旧角度跑 1~2 个周期。
+             * 只有超过 ENC_UART_STALE_DECAY_MS 仍无新帧, 才让速度缓慢衰减。 */
+            g_enc[id].cached_angle = g_enc[id].last_angle;
+            if ((now - g_enc[id].last_time) > (ENC_UART_STALE_DECAY_MS / 1000.0f)) {
+                g_enc[id].filtered_speed *= 0.90f;
+            }
+            return;
+        }
+        g_enc[id].uart_frame_seen = fc;
+    }
+#endif
+
+    // ---- 有新帧(或 I2C 模式每周期都读一次) ----
     float ang = enc_read_raw(id);
 
     if (ang < 0) {
-        // ★ I2C超时: 保守策略 — 保持last_angle不变, 速度缓慢衰减
-        //   不用速度外推(避免I2C恢复后角度跳跃导致速度尖峰)
+        // ★ 读取失败: 保持last_angle不变, 速度缓慢衰减
+        //   注意: 这里**不更新 last_time**。若更新, 恢复后的 dt 会被人为缩短,
+        //   速度就会虚高; 保持"上次有效角度时刻", 恢复后的 dt 天然覆盖整个断档期。
         g_enc[id].cached_angle = g_enc[id].last_angle;
-        g_enc[id].last_time = now;
-        // 速度缓慢衰减到0, 避免突变
         g_enc[id].filtered_speed *= 0.95f;
         return;
     }
@@ -138,11 +175,27 @@ void enc_update(int id) {
     // ---- 成功读取, 缓存角度 ----
     g_enc[id].cached_angle = ang;
 
+#if ENC_SOURCE_UART
+    /* UART 模式: 用"帧到达时刻"算 dt (帧由 STM32 以精确 2 ms 周期发出) */
+    now = (float)enc_uart_last_rx_us() * 1e-6f;
+#endif
+
     float dt = now - g_enc[id].last_time;
     float diff = ang - g_enc[id].last_angle;
     if (diff > M_PI) diff -= 2 * M_PI;
     else if (diff < -M_PI) diff += 2 * M_PI;
-    if (dt > 1e-5f) g_enc[id].speed = diff / dt;
+
+    /* 长时间断链后恢复(dt > 0.1 s, 例如 STM32 刚上电/掉线重连):
+       只做重同步, 不用这一大段角度差算速度(可能绕过 0/2π 导致误算), 避免速度尖峰。 */
+    if (dt > 0.1f || dt <= 0.0f) {
+        g_enc[id].last_angle = ang;
+        g_enc[id].last_time = now;
+        g_enc[id].speed = 0.0f;
+        g_enc[id].filtered_speed = 0.0f;
+        return;
+    }
+
+    g_enc[id].speed = diff / dt;
 
     // ★ 速度低通滤波: 抑制编码器跳变导致的速度噪声
     const float speed_lpf_alpha = 0.3f;
@@ -565,6 +618,11 @@ void motor_update(int id) {
     if (id >= MOTOR_MAX_NUM || !g_motor[id].initialized) return;
     motor_state_t* m = &g_motor[id];
 
+    // 每台电机各自的标定参数 (0 号=A 路编码器, 1 号=B 路编码器):
+    // 磁铁零位/相线顺序可能不同, 所以 PP 和 OFFSET 都是 per-motor 的
+    const float pp   = (id == 0) ? (float)POLAR_PAIRS         : (float)POLAR_PAIRS_1;
+    const float offs = (id == 0) ? ELEC_ANGLE_OFFSET          : ELEC_ANGLE_OFFSET_1;
+
     // ---- 开环速度模式: 不读编码器, 电角度自行推演 ----
     if (m->mode == MODE_OPENLOOP_SPEED) {
         int64_t now_us = esp_timer_get_time();
@@ -581,7 +639,7 @@ void motor_update(int id) {
 
         // 推进电角度: ωe = ωm × PP
         m->openloop_elec = normalize_angle(
-            m->openloop_elec + m->target_speed * (float)POLAR_PAIRS * dt);
+            m->openloop_elec + m->target_speed * pp * dt);
         return;                                    // ★ 不碰编码器
     }
 
@@ -605,7 +663,7 @@ void motor_update(int id) {
     // ---- Step 2: 统一闭环电角度 (所有模式共用!) ----
     // ★ 核心改造: 不再用目标速度或PID输出推演电角度
     //   直接从编码器真实位置 × 极对数 得到电角度
-    float elec_angle = normalize_angle(m->angle_accum * POLAR_PAIRS + ELEC_ANGLE_OFFSET);
+    float elec_angle = normalize_angle(m->angle_accum * pp + offs);
 
     // ---- Step 3: 根据模式计算Uq电压 (单位: 伏特 V) ----
     float Uq_volts = 0.0f;
@@ -642,6 +700,11 @@ void motor_update(int id) {
     }
 
     // ---- Step 4: SVPWM变换 + PWM输出 ----
+    // ★ 方向补偿: pp<0 表示"编码器方向为负"(磁场正转时编码器角度反而减小)。
+    //   此时 elec_angle 仍正确跟踪转子, 但 Uq>0 的力矩会把转子推向"编码器角度减小"的方向,
+    //   速度/位置环会变成正反馈(飞车)。把闭环输出 Uq 取反, 等价于物理对调两根相线:
+    //   正 Uq 现在对应"编码器角度增大"的方向, 速度环恢复负反馈。
+    if (pp < 0) Uq_volts = -Uq_volts;
     m->last_uq = Uq_volts;
     foc_output(id, Uq_volts, elec_angle);
 

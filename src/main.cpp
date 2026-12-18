@@ -1,4 +1,4 @@
-/**
+﻿/**
  * @file main.cpp
  * @brief 2804 云台电机 FOC 开环标定 + 分级自检
  *
@@ -26,6 +26,9 @@
 // 参数区 —— 改这里
 // ================================================================
 #define APP_MODE              7     // 2=开环标定 7=开环匀速 4=逐相定位 6=静态逐相通电 1=自检 0=只看编码器 5=AS5600 9=舵机扫描
+
+// 测试/标定目标电机: 0 = 0 号(A 路编码器, 相线 GPIO4/5/6); 1 = 1 号(B 路编码器, 相线 GPIO16/17/18)
+#define TEST_MOTOR            1
 
 #define ENC_SDA_GPIO          7     // AS5600 SDA
 #define ENC_SCL_GPIO          15    // AS5600 SCL
@@ -93,7 +96,7 @@ static inline float clampf_(float v, float lo, float hi)
 static float enc_read_retry(void)
 {
     for (int i = 0; i < 3; i++) {
-        float a = enc_read_raw(0);
+        float a = enc_read_raw(TEST_MOTOR);
         if (a >= 0.0f) return a;
         esp_rom_delay_us(2000);
     }
@@ -114,16 +117,16 @@ static void cal_pwm_init(void)
     ledc_timer_config(&tc);
 
     const int pins[3] = {
-        MOTOR_PHASE_A_GPIO_0,
-        MOTOR_PHASE_B_GPIO_0,
-        MOTOR_PHASE_C_GPIO_0
+        (TEST_MOTOR == 0) ? MOTOR_PHASE_A_GPIO_0 : MOTOR_PHASE_A_GPIO_1,
+        (TEST_MOTOR == 0) ? MOTOR_PHASE_B_GPIO_0 : MOTOR_PHASE_B_GPIO_1,
+        (TEST_MOTOR == 0) ? MOTOR_PHASE_C_GPIO_0 : MOTOR_PHASE_C_GPIO_1
     };
 
     for (int i = 0; i < 3; i++) {
         ledc_channel_config_t cc = {};
         cc.gpio_num   = (gpio_num_t)pins[i];
         cc.speed_mode = LEDC_LOW_SPEED_MODE;
-        cc.channel    = (ledc_channel_t)i;
+        cc.channel    = (ledc_channel_t)(TEST_MOTOR * 3 + i);
         cc.intr_type  = LEDC_INTR_DISABLE;
         cc.duty       = 512;         // 50% = 0V
         cc.hpoint     = 0;
@@ -165,12 +168,13 @@ static void cal_set_vector(float elec_angle, float volts)
     uint32_t d1 = (uint32_t)(tb * 1023.0f);
     uint32_t d2 = (uint32_t)(tc * 1023.0f);
 
-    ledc_set_duty(LEDC_LOW_SPEED_MODE, (ledc_channel_t)0, d0);
-    ledc_set_duty(LEDC_LOW_SPEED_MODE, (ledc_channel_t)1, d1);
-    ledc_set_duty(LEDC_LOW_SPEED_MODE, (ledc_channel_t)2, d2);
-    ledc_update_duty(LEDC_LOW_SPEED_MODE, (ledc_channel_t)0);
-    ledc_update_duty(LEDC_LOW_SPEED_MODE, (ledc_channel_t)1);
-    ledc_update_duty(LEDC_LOW_SPEED_MODE, (ledc_channel_t)2);
+    const int base = TEST_MOTOR * 3;
+    ledc_set_duty(LEDC_LOW_SPEED_MODE, (ledc_channel_t)(base + 0), d0);
+    ledc_set_duty(LEDC_LOW_SPEED_MODE, (ledc_channel_t)(base + 1), d1);
+    ledc_set_duty(LEDC_LOW_SPEED_MODE, (ledc_channel_t)(base + 2), d2);
+    ledc_update_duty(LEDC_LOW_SPEED_MODE, (ledc_channel_t)(base + 0));
+    ledc_update_duty(LEDC_LOW_SPEED_MODE, (ledc_channel_t)(base + 1));
+    ledc_update_duty(LEDC_LOW_SPEED_MODE, (ledc_channel_t)(base + 2));
 }
 
 // ================================================================
@@ -270,22 +274,23 @@ static void calibrate(void)
              (double)offset, (double)(offset * 180.0f / (float)M_PI));
     ESP_LOGW(TAG, "--------------------------------------------------");
 
+    const char *sfx = (TEST_MOTOR == 0) ? "" : "_1";
     if (pp_signed > 0.0f) {
-        ESP_LOGW(TAG, " 建议写入 foc_config.h:");
-        ESP_LOGW(TAG, "   #define POLAR_PAIRS          %.0f", (double)pp_round);
-        ESP_LOGW(TAG, "   #define ELEC_ANGLE_OFFSET    %.5ff", (double)offset);
+        ESP_LOGW(TAG, " 建议写入 foc_config.h (TEST_MOTOR=%d):", TEST_MOTOR);
+        ESP_LOGW(TAG, "   #define POLAR_PAIRS%s          %.0f", sfx, (double)pp_round);
+        ESP_LOGW(TAG, "   #define ELEC_ANGLE_OFFSET%s    %.5ff", sfx, (double)offset);
     } else {
         ESP_LOGW(TAG, " 编码器方向为负 -> 二选一:");
         ESP_LOGW(TAG, "   A. 物理交换电机任意两根相线 (最干脆)");
-        ESP_LOGW(TAG, "   B. POLAR_PAIRS 填 -%.0f (库里 normalize 支持负值)", (double)pp_round);
-        ESP_LOGW(TAG, "   然后 ELEC_ANGLE_OFFSET = %.5ff", (double)offset);
+        ESP_LOGW(TAG, "   B. POLAR_PAIRS%s 填 -%.0f (库里 normalize 支持负值)", sfx, (double)pp_round);
+        ESP_LOGW(TAG, "   然后 ELEC_ANGLE_OFFSET%s = %.5ff", sfx, (double)offset);
     }
     ESP_LOGW(TAG, "==================================================");
 
     // ---- 5) 待机观测 ----
     while (1) {
-        enc_update(0);
-        ESP_LOGI(TAG, "idle: raw=%.4f rad", enc_get_cached_angle(0));
+        enc_update(TEST_MOTOR);
+        ESP_LOGI(TAG, "idle: raw=%.4f rad", enc_get_cached_angle(TEST_MOTOR));
         vTaskDelay(pdMS_TO_TICKS(1000));
     }
 }
@@ -295,7 +300,8 @@ static void calibrate(void)
 // ================================================================
 static bool enc_probe(void)
 {
-    ESP_LOGI(TAG, "--- 编码器自检 (I2C0: SDA=%d, SCL=%d) ---", ENC_SDA_GPIO, ENC_SCL_GPIO);
+    ESP_LOGI(TAG, "--- 编码器自检 (TEST_MOTOR=%d, I2C0: SDA=%d, SCL=%d) ---",
+             TEST_MOTOR, ENC_SDA_GPIO, ENC_SCL_GPIO);
 
     if (!enc_init(0, ENC_SDA_GPIO, ENC_SCL_GPIO)) {
         ESP_LOGE(TAG, "enc_init 失败");
@@ -306,7 +312,7 @@ static bool enc_probe(void)
     float amin = 99.0f, amax = -99.0f;
 
     for (int i = 0; i < ENC_PROBE_SAMPLES; i++) {
-        float a = enc_read_raw(0);
+        float a = enc_read_raw(TEST_MOTOR);
         if (a >= 0.0f) {
             ok_cnt++;
             if (a < amin) amin = a;
@@ -337,27 +343,27 @@ static void self_test(void)
     }
 
     motor_foc_init();
-    motor_torque(0, 0.0f);
+    motor_torque(TEST_MOTOR, 0.0f);
 
     ESP_LOGW(TAG, "--- 力矩锁轴: %.2f (约 %.2fV), %d 秒 ---",
              TORQUE_TEST_VALUE, TORQUE_TEST_VALUE * TORQUE_MAX_V, TORQUE_TEST_SECONDS);
-    motor_torque(0, TORQUE_TEST_VALUE);
+    motor_torque(TEST_MOTOR, TORQUE_TEST_VALUE);
     for (int ms = 0; ms < TORQUE_TEST_SECONDS * 1000; ms++) {
-        motor_update(0);
+        motor_update(TEST_MOTOR);
         esp_rom_delay_us(CTRL_STEP_US);
     }
-    motor_torque(0, 0.0f);
+    motor_torque(TEST_MOTOR, 0.0f);
     for (int ms = 0; ms < 100; ms++) {
-        motor_update(0);
+        motor_update(TEST_MOTOR);
         esp_rom_delay_us(CTRL_STEP_US);
     }
 
     ESP_LOGW(TAG, "--- 速度环: %.1f rad/s, %d 秒 (带停转诊断) ---",
              SPEED_TEST_VALUE, SPEED_TEST_SECONDS);
-    motor_speed(0, SPEED_TEST_VALUE);
+    motor_speed(TEST_MOTOR, SPEED_TEST_VALUE);
 
     // ---- 停转诊断状态 ----
-    float ang_last     = enc_get_cached_angle(0);
+    float ang_last     = enc_get_cached_angle(TEST_MOTOR);
     int   stall_ms     = 0;      // 连续静止累计时间
     int   stall_count  = 0;      // 停转次数
     int   i2c_bad      = 0;      // I2C 采样失败的轮次数
@@ -365,11 +371,11 @@ static void self_test(void)
     int   ok5          = 5;
 
     for (int ms = 0; ms < SPEED_TEST_SECONDS * 1000; ms++) {
-        motor_update(0);
+        motor_update(TEST_MOTOR);
         esp_rom_delay_us(CTRL_STEP_US);
 
-        float ang = enc_get_cached_angle(0);
-        float spd = enc_get_speed(0);
+        float ang = enc_get_cached_angle(TEST_MOTOR);
+        float spd = enc_get_speed(TEST_MOTOR);
 
         // 每 100 个循环判断一次: 2 rad/s 应转过约 0.2 rad, 小于 0.05 视为静止
         if ((ms % 100) == 0) {
@@ -386,7 +392,7 @@ static void self_test(void)
         if ((ms % 200) == 0) {
             ok5 = 0;
             for (int k = 0; k < 5; k++) {
-                if (enc_read_raw(0) >= 0.0f) ok5++;
+                if (enc_read_raw(TEST_MOTOR) >= 0.0f) ok5++;
             }
             if (ok5 < 5) i2c_bad++;
         }
@@ -411,7 +417,7 @@ static void self_test(void)
     }
 
     ESP_LOGW(TAG, "--- 速度环结束: 停转 %d 次, I2C 异常 %d 次 ---", stall_count, i2c_bad);
-    motor_torque(0, 0.0f);
+    motor_torque(TEST_MOTOR, 0.0f);
 }
 
 #if APP_MODE == 9
@@ -454,12 +460,13 @@ static void cal_set_duty3(float da, float db, float dc)
     uint32_t b = (uint32_t)(clampf_(db, 0.0f, 1.0f) * 1023.0f);
     uint32_t c = (uint32_t)(clampf_(dc, 0.0f, 1.0f) * 1023.0f);
 
-    ledc_set_duty(LEDC_LOW_SPEED_MODE, (ledc_channel_t)0, a);
-    ledc_set_duty(LEDC_LOW_SPEED_MODE, (ledc_channel_t)1, b);
-    ledc_set_duty(LEDC_LOW_SPEED_MODE, (ledc_channel_t)2, c);
-    ledc_update_duty(LEDC_LOW_SPEED_MODE, (ledc_channel_t)0);
-    ledc_update_duty(LEDC_LOW_SPEED_MODE, (ledc_channel_t)1);
-    ledc_update_duty(LEDC_LOW_SPEED_MODE, (ledc_channel_t)2);
+    const int base = TEST_MOTOR * 3;
+    ledc_set_duty(LEDC_LOW_SPEED_MODE, (ledc_channel_t)(base + 0), a);
+    ledc_set_duty(LEDC_LOW_SPEED_MODE, (ledc_channel_t)(base + 1), b);
+    ledc_set_duty(LEDC_LOW_SPEED_MODE, (ledc_channel_t)(base + 2), c);
+    ledc_update_duty(LEDC_LOW_SPEED_MODE, (ledc_channel_t)(base + 0));
+    ledc_update_duty(LEDC_LOW_SPEED_MODE, (ledc_channel_t)(base + 1));
+    ledc_update_duty(LEDC_LOW_SPEED_MODE, (ledc_channel_t)(base + 2));
 }
 
 // ================================================================
@@ -538,9 +545,9 @@ static void phase_test(void)
                 int w0 = (int)(d[0] * 1023.0f);
                 int w1 = (int)(d[1] * 1023.0f);
                 int w2 = (int)(d[2] * 1023.0f);
-                int r0 = (int)ledc_get_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0);
-                int r1 = (int)ledc_get_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_1);
-                int r2 = (int)ledc_get_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_2);
+                int r0 = (int)ledc_get_duty(LEDC_LOW_SPEED_MODE, (ledc_channel_t)(TEST_MOTOR * 3 + 0));
+                int r1 = (int)ledc_get_duty(LEDC_LOW_SPEED_MODE, (ledc_channel_t)(TEST_MOTOR * 3 + 1));
+                int r2 = (int)ledc_get_duty(LEDC_LOW_SPEED_MODE, (ledc_channel_t)(TEST_MOTOR * 3 + 2));
                 ESP_LOGW(TAG, "  [LEDC] 相%s 写入=%d/%d/%d  回读=%d/%d/%d",
                          pn[ph], w0, w1, w2, r0, r1, r2);
             }
@@ -603,26 +610,26 @@ static void openloop_speed_test(void)
     }
 
     motor_foc_init();
-    motor_openloop_voltage(0, OPENLOOP_TEST_VOLTS);
-    motor_speed_openloop(0, OPENLOOP_TEST_SPEED);
+    motor_openloop_voltage(TEST_MOTOR, OPENLOOP_TEST_VOLTS);
+    motor_speed_openloop(TEST_MOTOR, OPENLOOP_TEST_SPEED);
 
     ESP_LOGW(TAG, "=== 开环匀速: %.1f rad/s, Uq=%.1fV, %d 秒 (不读编码器闭环) ===",
              (double)OPENLOOP_TEST_SPEED, (double)OPENLOOP_TEST_VOLTS,
              OPENLOOP_TEST_SECONDS);
 
     for (int ms = 0; ms < OPENLOOP_TEST_SECONDS * 1000; ms++) {
-        motor_update(0);
-        enc_update(0);            // 仅用于监测实际转速, 不参与控制
+        motor_update(TEST_MOTOR);
+        enc_update(TEST_MOTOR);            // 仅用于监测实际转速, 不参与控制
         esp_rom_delay_us(CTRL_STEP_US);
 
         if ((ms % 1000) == 0) {
             ESP_LOGI(TAG, "  t=%2ds  Uq=%.2fV  实测转速=%.2f rad/s  角度=%.3f",
-                     ms / 1000, (double)motor_get_uq(0),
-                     (double)enc_get_speed(0), (double)enc_get_cached_angle(0));
+                     ms / 1000, (double)motor_get_uq(TEST_MOTOR),
+                     (double)enc_get_speed(TEST_MOTOR), (double)enc_get_cached_angle(TEST_MOTOR));
         }
     }
 
-    motor_torque(0, 0.0f);
+    motor_torque(TEST_MOTOR, 0.0f);
     ESP_LOGW(TAG, "开环测试结束, 已停止输出");
     while (1) vTaskDelay(pdMS_TO_TICKS(1000));
 }
@@ -648,10 +655,14 @@ extern "C" void app_main(void)
                  (rr == ESP_RST_TASK_WDT) ? "((!!) 任务看门狗!!)" : "(其他)");
     }
     ESP_LOGI(TAG, "=================================================");
-    ESP_LOGI(TAG, " 2804 FOC   VBUS=%.1fV  PP=%d  OFFSET=%.4f rad",
-             (double)VBUS, POLAR_PAIRS, (double)ELEC_ANGLE_OFFSET);
+    ESP_LOGI(TAG, " 2804 FOC   VBUS=%.1fV  TEST_MOTOR=%d  PP=%d  OFFSET=%.4f rad",
+             (double)VBUS, TEST_MOTOR,
+             (TEST_MOTOR == 0) ? POLAR_PAIRS : POLAR_PAIRS_1,
+             (double)((TEST_MOTOR == 0) ? ELEC_ANGLE_OFFSET : ELEC_ANGLE_OFFSET_1));
     ESP_LOGI(TAG, " 相线 A=%d B=%d C=%d",
-             MOTOR_PHASE_A_GPIO_0, MOTOR_PHASE_B_GPIO_0, MOTOR_PHASE_C_GPIO_0);
+             (TEST_MOTOR == 0) ? MOTOR_PHASE_A_GPIO_0 : MOTOR_PHASE_A_GPIO_1,
+             (TEST_MOTOR == 0) ? MOTOR_PHASE_B_GPIO_0 : MOTOR_PHASE_B_GPIO_1,
+             (TEST_MOTOR == 0) ? MOTOR_PHASE_C_GPIO_0 : MOTOR_PHASE_C_GPIO_1);
     ESP_LOGI(TAG, "=================================================");
     vTaskDelay(pdMS_TO_TICKS(500));
 
@@ -726,10 +737,13 @@ extern "C" void app_main(void)
         ESP_LOGW(TAG, "APP_MODE=0: 只观测编码器, 不驱动电机");
     }
     while (1) {
-        enc_update(0);
+        /* 每 20ms 更新一次编码器(这样速度才算得出来), 每 500ms 打印一次 */
+        for (int k = 0; k < 25; k++) {
+            enc_update(TEST_MOTOR);
+            vTaskDelay(pdMS_TO_TICKS(20));
+        }
         ESP_LOGI(TAG, "idle: raw=%.4f rad  speed=%.2f",
-                 enc_get_cached_angle(0), enc_get_speed(0));
-        vTaskDelay(pdMS_TO_TICKS(500));
+                 enc_get_cached_angle(TEST_MOTOR), enc_get_speed(TEST_MOTOR));
     }
 #endif
 #endif
