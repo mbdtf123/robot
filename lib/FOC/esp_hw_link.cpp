@@ -708,11 +708,15 @@ void motor_update(int id) {
     m->last_uq = Uq_volts;
     foc_output(id, Uq_volts, elec_angle);
 
-    // 调试打印 (每500次循环, 约0.5秒)
+    // 调试打印 (每500次循环, 约0.5秒)。
+    // ★ 2026-12-18: printf 走 UART 阻塞 ~5 ms，会把 1 ms 控制循环卡住 -> 电机顿一下。
+    //   默认由 FOC_DEBUG_PRINT=0 关掉；要看时在 foc_config.h 里改 1。
+#if FOC_DEBUG_PRINT
     static int dbg_cnt[2] = {0, 0};
     if (++dbg_cnt[id] >= 500) {
         dbg_cnt[id] = 0;
         printf("M%d: raw=%.3f acc=%.3f ele=%.2f Uq=%.2fV spd=%.2f mode=%d\n",
                id, raw_angle, m->angle_accum, elec_angle, Uq_volts, cur_speed, m->mode);
     }
+#endif
 }

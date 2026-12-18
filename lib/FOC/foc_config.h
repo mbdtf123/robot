@@ -125,4 +125,11 @@
 // 所以大多数周期"本来就没有新帧", 不能每个周期都当失败去衰减(算法见 enc_update).
 #define ENC_UART_STALE_DECAY_MS  20
 
+// ======== 控制循环内的调试打印 (2026-12-18 加) ========
+// 0 = 关闭 motor_update() 里每 500 次循环的 "M%d: raw=... Uq=..." printf。
+//     printf/ESP_LOGI 走 UART 是阻塞的（~60 字节 ≈ 5 ms），在 1 ms 控制循环里每 0.5 s
+//     卡一次 -> 磁场冻结几 ms -> 电机顿一下（双电机时两路叠加更明显）。
+//     需要看每路的 raw/ele/Uq 时临时改成 1（会变涩，属正常）。
+#define FOC_DEBUG_PRINT     0
+
 #endif // FOC_CONFIG_H_
